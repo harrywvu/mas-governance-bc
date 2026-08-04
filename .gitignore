@@ -1,0 +1,30 @@
+# Node / Hardhat
+node_modules/
+artifacts/
+cache/
+types/
+coverage/
+
+# Python
+venv/
+__pycache__/
+*.pyc
+*.egg-info/
+
+# Secrets (dev-only; regenerated per run)
+harness/agents_local.json
+
+# Runtime logs
+hardhat-node.log
+hardhat-node.err.log
+
+# Generated experiment data (regenerable via scripts/run_experiment.py)
+results/
+
+# Local opencode config (not project code)
+.agents/
+skills-lock.json
+
+# OS
+.DS_Store
+Thumbs.db
