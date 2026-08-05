@@ -40,15 +40,20 @@ def make_document(role, rng):
     return " ".join(words)
 
 
-def generate_normal(role, count, nonce_start=0, seed=None, agents=None, k=4):
+def generate_normal(role, count, nonce_start=0, seed=None, agents=None, k=4, phase=None):
     """Build `count` plausible legitimate request objects for `role`.
 
     `agents` maps role name -> eth_account.Account; when provided, requests
     are signed by that agent (agent address = claimed agent). Without agents,
     requests carry signature=None for offline testing.
     """
-    rng = RandomState(seed)
     role_int = ROLE[role]
+    # Legitimate traffic follows the deterministic turn schedule by default.
+    # Callers may still supply an explicit phase for focused tests.
+    if phase is None:
+        phase = role_int - ROLE["monitor"]
+
+    rng = RandomState(seed)
     agent_acct = (agents or {}).get(role)
 
     requests = []
@@ -56,7 +61,7 @@ def generate_normal(role, count, nonce_start=0, seed=None, agents=None, k=4):
         text = make_document(role, rng)
         nonce = nonce_start + i
         requests.append(
-            make_request(agent_acct, role_int, 0, nonce, text, row=None, k=k)
+            make_request(agent_acct, role_int, phase, nonce, text, row=None, k=k)
         )
     return requests
 

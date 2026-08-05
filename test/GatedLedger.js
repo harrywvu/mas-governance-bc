@@ -210,6 +210,14 @@ describe("GatedLedger", function () {
   });
 
   describe("owner configuration", function () {
+    it("cycles the turn clock through all phases and back to Monitor", async function () {
+      for (const phase of [Phase.Analyze, Phase.Admin, Phase.Report, Phase.Monitor]) {
+        const tx = await gate.connect(owner).advancePhase();
+        await expect(tx).to.emit(gate, "PhaseAdvanced").withArgs(phase);
+        expect(await gate.currentPhase()).to.equal(phase);
+      }
+    });
+
     it("reverts when a non-owner sets gate flags", async function () {
       await expect(gate.connect(attacker).setGateFlags(true, true)).to.be.revertedWith("GatedLedger: only owner");
     });

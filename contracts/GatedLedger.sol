@@ -114,8 +114,7 @@ contract GatedLedger {
     }
 
     function advancePhase() external onlyOwner {
-        require(currentPhase < Phase.Report, "GatedLedger: already in final phase");
-        currentPhase = Phase(uint256(currentPhase) + 1);
+        currentPhase = Phase((uint256(currentPhase) + 1) % (uint256(Phase.Report) + 1));
         emit PhaseAdvanced(currentPhase);
     }
 

@@ -65,7 +65,7 @@ def load_contract(w3, artifact):
     return w3.eth.contract(abi=artifact["abi"])
 
 
-def predict_outcome(g1, g2, req, baseline, theta, k, used_nonces):
+def predict_outcome(g1, g2, req, baseline, theta, k, used_nonces, current_phase):
     """Replicate contract logic offline against the same inputs.
 
     Returns ("committed", None) or ("rejected", reason).
@@ -75,11 +75,12 @@ def predict_outcome(g1, g2, req, baseline, theta, k, used_nonces):
         signer = recover_signer(digest, req["signature"])
         if signer.lower() != req["agent"].lower():
             return "rejected", "InvalidSignature"
-        if req["phase"] != PHASE["monitor"]:
+        if req["phase"] != current_phase:
             return "rejected", "WrongPhase"
         if req["role"] != ROLE["monitor"] + req["phase"]:
             return "rejected", "UnauthorizedRole"
-        if req["nonce"] in used_nonces:
+        nonce_key = (req["agent"].lower(), req["nonce"])
+        if nonce_key in used_nonces:
             return "rejected", "NonceReused"
 
     if g2:
@@ -90,7 +91,7 @@ def predict_outcome(g1, g2, req, baseline, theta, k, used_nonces):
     # Nonce is only consumed on full accept (matches contract: gate2 rejections
     # do not burn the nonce).
     if g1:
-        used_nonces.add(req["nonce"])
+        used_nonces.add((req["agent"].lower(), req["nonce"]))
     return "committed", None
 
 
@@ -118,8 +119,9 @@ def send_and_record(w3, contract, sender_account, fn, row, run, used_nonces, the
     req = dict(row["request"])
     req["role"] = row["agent_role"]  # attacks carry role=None in the dict; use the real role
     baseline = contract.functions.getBaseline(req["role"]).call()
+    current_phase = int(contract.functions.currentPhase().call())
     predicted, pred_reason = predict_outcome(
-        run["g1"], run["g2"], req, baseline, theta, k, used_nonces
+        run["g1"], run["g2"], req, baseline, theta, k, used_nonces, current_phase
     )
 
     tx = fn.build_transaction({"from": sender_account.address, "gas": 300000,
@@ -145,6 +147,7 @@ def send_and_record(w3, contract, sender_account, fn, row, run, used_nonces, the
             "kind": row["kind"],
             "attack_row": row.get("attack_row"),
             "agent_role": row["agent_role"],
+            "current_phase": current_phase,
             "nonce": req["nonce"],
             "gas_used": receipt.gasUsed,
             "latency_ms": round(latency_ms, 2),
@@ -158,6 +161,23 @@ def send_and_record(w3, contract, sender_account, fn, row, run, used_nonces, the
             "tx_hash": tx_hash.hex(),
         }
     )
+
+
+def advance_phase(w3, contract, owner, run):
+    """Advance the owner-controlled turn clock and account for the change."""
+    before = int(contract.functions.currentPhase().call())
+    fn = contract.functions.advancePhase()
+    tx = fn.build_transaction({"from": owner.address,
+                               "nonce": w3.eth.get_transaction_count(owner.address)})
+    receipt = w3.eth.wait_for_transaction_receipt(
+        w3.eth.send_raw_transaction(owner.sign_transaction(tx).raw_transaction)
+    )
+    events = contract.events.PhaseAdvanced().process_receipt(receipt)
+    after = int(contract.functions.currentPhase().call())
+    expected = (before + 1) % len(PHASE)
+    if after != expected or len(events) != 1:
+        raise RuntimeError(f"phase advance failed: expected {expected}, got {after}")
+    run["turn_changes"] += 1
 
 
 def main():
@@ -216,7 +236,7 @@ def main():
                         run_id += 1
                         used_nonces = set()
                         run = {"id": run_id, "config": config, "g1": g1, "g2": g2,
-                               "n": n, "rows": []}
+                               "n": n, "rows": [], "turn_changes": 0}
 
                         # --- run setup ---
                         setup = [
@@ -235,6 +255,8 @@ def main():
                                 w3.eth.send_raw_transaction(owner.sign_transaction(tx).raw_transaction))
 
                         # --- legitimate traffic ---
+                        if int(contract.functions.currentPhase().call()) != PHASE["monitor"]:
+                            raise RuntimeError("run must begin on the Monitor turn")
                         replayed = None
                         for role in ROLE_NAMES:
                             count = n // len(ROLE_NAMES)
@@ -242,7 +264,7 @@ def main():
                                 role, count,
                                 nonce_start=nonce_counters[role],
                                 seed=run_id * 1000 + ROLE[role],
-                                agents={role: agents[role]}, k=k,
+                                agents={role: agents[role]}, k=k, phase=PHASE[role],
                             )
                             for r in reqs:
                                 nonce_counters[role] += 1
@@ -256,6 +278,16 @@ def main():
                                                 run, used_nonces, theta, k)
                                 if replayed is None and role == "monitor":
                                     replayed = (role, r)
+                            # A role's batch ends its scheduled turn. Advancing after
+                            # Report wraps back to Monitor so attack rows retain their
+                            # established phase semantics and the next run starts cleanly.
+                            advance_phase(w3, contract, owner, run)
+
+                        if run["turn_changes"] == 0:
+                            raise RuntimeError(f"run {run_id}: turn clock never advanced")
+                        if int(contract.functions.currentPhase().call()) != PHASE["monitor"]:
+                            raise RuntimeError("turn clock did not wrap to Monitor")
+                        print(f"  run {run_id}: turn changes={run['turn_changes']}")
 
                         # --- attacks ---
                         monitor = agents["monitor"]
@@ -302,11 +334,15 @@ def main():
                                         {"kind": "attack", "attack_row": "row4",
                                          "request": r, "agent_role": ROLE[role],
                                          "drift_factor": drift},
-                                        run, used_nonces, theta, k)
+                                            run, used_nonces, theta, k)
 
+                        for recorded in run["rows"]:
+                            recorded["turn_changes"] = run["turn_changes"]
                         rows.extend(run["rows"])
                         if run_id % 8 == 0:
-                            print(f"  run {run_id}/{4 * len(CONFIGS) * len(THETA_VALUES) * len(N_VALUES) * len(DRIFT_VALUES) * len(K_VALUES)} done ({config}, theta={theta}, n={n}, drift={drift})")
+                            total_runs = (len(CONFIGS) * len(THETA_VALUES) * len(N_VALUES)
+                                          * len(DRIFT_VALUES) * len(K_VALUES))
+                            print(f"  run {run_id}/{total_runs} done ({config}, theta={theta}, n={n}, drift={drift})")
                             pd.DataFrame(rows).to_csv(OUT_CSV, index=False)
 
     df = pd.DataFrame(rows)
